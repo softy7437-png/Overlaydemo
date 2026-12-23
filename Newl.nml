@@ -1,0 +1,299 @@
+package com.s2.esp;
+
+import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.graphics.PixelFormat;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.util.DisplayMetrics;
+import android.view.WindowManager;
+import androidx.annotation.Nullable;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+
+public class EspService extends Service {
+
+    /** Список боксов, читается из OverlayView каждые 16 мс. */
+    public static volatile List<Box> boxes = new ArrayList<>();
+
+    private MediaProjection projection;
+    private VirtualDisplay virtualDisplay;
+    private ImageReader imageReader;
+    private HandlerThread bgThread;
+    private WindowManager wm;
+    private OverlayView overlay;
+
+    @Override public int onStartCommand(Intent i, int f, int startId) {
+        startForeground(1, makeNotification());
+
+        if (projection == null) {
+            int code = i.getIntExtra("code", -1);
+            Intent data = i.getParcelableExtra("data");
+            if (code == Activity.RESULT_OK && data != null) {
+                MediaProjectionManager mpm = (MediaProjectionManager)
+                        getSystemService(MEDIA_PROJECTION_SERVICE);
+                projection = mpm.getMediaProjection(code, data);
+                startCapture();
+                showOverlay();
+            }
+        }
+        return START_STICKY;
+    }
+
+    private Notification makeNotification() {
+        String ch = "esp";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm.getNotificationChannel(ch) == null)
+                nm.createNotificationChannel(
+                    new NotificationChannel(ch, "ESP", NotificationManager.IMPORTANCE_MIN));
+        }
+        return new Notification.Builder(this, ch)
+                .setContentTitle("ESP active")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .build();
+    }
+
+    private void startCapture() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int w = dm.widthPixels, h = dm.heightPixels, d = dm.densityDpi;
+
+        bgThread = new HandlerThread("cap");
+        bgThread.start();
+        Handler h2 = new Handler(bgThread.getLooper());
+
+        imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+        virtualDisplay = projection.createVirtualDisplay(
+                "esp",
+                w, h, d,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader.getSurface(),
+                null, h2);
+
+        imageReader.setOnImageAvailableListener(reader -> {
+            Image img = null;
+            try {
+                img = reader.acquireLatestImage();
+                if (img == null) return;
+                Image.Plane plane = img.getPlanes()[0];
+                ByteBuffer buf = plane.getBuffer();
+                int stride = plane.getRowStride();
+                detect(buf, stride, img.getWidth(), img.getHeight());
+            } catch (Exception ignored) {
+            } finally {
+                if (img != null) img.close();
+            }
+        }, h2);
+    }
+
+    /**
+     * Скан пикселей. Ищем красный контур врага (в настройках игры:
+     * "Outline enemies" = Red). Кластеризуем красные пиксели в боксы.
+     */
+    private void detect(ByteBuffer buf, int stride, int w, int h) {
+        final int step = 6;      // шаг скана
+        final int cell = 24;     // размер ячейки кластера
+        final int cols = w / cell, rows = h / cell;
+        boolean[][] grid = new boolean[rows][cols];
+
+        // 1) скан: помечаем ячейки, где есть красные пиксели
+        for (int y = 0; y < h; y += step) {
+            int rowOff = y * stride;
+            for (int x = 0; x < w; x += step) {
+                int idx = rowOff + x * 4;
+                int r = buf.get(idx) & 0xFF;
+                int g = buf.get(idx + 1) & 0xFF;
+                int b = buf.get(idx + 2) & 0xFF;
+                // красный контур: R высокий, G/B низкие
+                if (r > 180 && g < 90 && b < 90 && (r - Math.max(g, b)) > 120) {
+                    grid[y / cell][x / cell] = true;
+                }
+            }
+        }
+
+        // 2) BFS-кластеризация: собираем связные группы в боксы
+        boolean[][] seen = new boolean[rows][cols];
+        List<Box> found = new ArrayList<>();
+        int[] qx = new int[rows * cols];
+        int[] qy = new int[rows * cols];
+
+        for (int cy = 0; cy < rows; cy++) {
+            for (int cx = 0; cx < cols; cx++) {
+                if (!grid[cy][cx] || seen[cy][cx]) continue;
+
+                int head = 0, tail = 0, count = 0;
+                qx[tail] = cx; qy[tail] = cy; tail++;
+                seen[cy][cx] = true;
+
+                int minX = cx, maxX = cx, minY = cy, maxY = cy;
+
+                while (head < tail) {
+                    int x = qx[head], y = qy[head]; head++; count++;
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            int nx = x + dx, ny = y + dy;
+                            if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+                            if (!grid[ny][nx] || seen[ny][nx]) continue;
+                            seen[ny][nx] = true;
+                            qx[tail] = nx; qy[tail] = ny; tail++;
+                        }
+                    }
+                }
+
+                int bw = (maxX - minX + 1) * cell;
+                int bh = (maxY - minY + 1) * cell;
+
+                // 3) фильтр: мелкое = шум, широкое = HUD, огромное = глюк
+                if (count < 3) continue;              // слишком мало пикселей
+                if (bh < 30) continue;                // слишком низко
+                if (bh > h / 2) continue;             // слишком высоко (HUD)
+                if (bw > bh * 3) continue;            // горизонтальное (полоска HP)
+
+                found.add(new Box(
+                        minX * cell, minY * cell,
+                        (maxX + 1) * cell, (maxY + 1) * cell));
+            }
+        }
+
+        // сброс при явном глюке (весь экран красный / смена сцены)
+        if (found.size() > 30) found.clear();
+        boxes = found;
+    }
+
+    private void showOverlay() {
+        wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        overlay = new OverlayView(this);
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        wm.addView(overlay, lp);
+    }
+
+    @Override public void onDestroy() {
+        if (overlay != null && wm != null) try { wm.removeView(overlay); } catch (Exception ignored) {}
+        if (virtualDisplay != null) virtualDisplay.release();
+        if (imageReader != null) imageReader.close();
+        if (projection != null) projection.stop();
+        if (bgThread != null) bgThread.quitSafely();
+        super.onDestroy();
+    }
+
+    @Nullable @Override public IBinder onBind(Intent i) { return null; }
+
+    public static class Box {
+        public final float x1, y1, x2, y2;
+        public Box(float x1, float y1, float x2, float y2) {
+            this.x1 = x1; this.y1 = y1; this.x2 = x2; this.y2 = y2;
+        }
+        public float cx() { return (x1 + x2) / 2f; }
+        public float cy() { return (y1 + y2) / 2f; }
+    }
+}package com.s2.esp;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.View;
+import java.util.List;
+
+public class OverlayView extends View {
+
+    private final Paint pBox  = new Paint();
+    private final Paint pHead = new Paint();
+    private final Paint pLine = new Paint();
+    private final Paint pText = new Paint();
+
+    private final Handler h = new Handler(Looper.getMainLooper());
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() {
+            invalidate();
+            h.postDelayed(this, 16);   // ~60 Гц
+        }
+    };
+
+    public OverlayView(Context c) {
+        super(c);
+        pBox.setColor(Color.RED);
+        pBox.setStyle(Paint.Style.STROKE);
+        pBox.setStrokeWidth(5f);
+        pBox.setAntiAlias(true);
+
+        pHead.setColor(Color.YELLOW);
+        pHead.setStyle(Paint.Style.FILL);
+        pHead.setAntiAlias(true);
+
+        pLine.setColor(Color.argb(180, 255, 255, 0));
+        pLine.setStrokeWidth(2f);
+
+        pText.setColor(Color.YELLOW);
+        pText.setTextSize(32f);
+        pText.setAntiAlias(true);
+    }
+
+    @Override protected void attachToWindow() {
+        super.attachToWindow();
+        h.post(ticker);
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        h.removeCallbacks(ticker);
+        super.onDetachedFromWindow();
+    }
+
+    @Override protected void onDraw(Canvas c) {
+        List<EspService.Box> list = EspService.boxes;
+        if (list == null || list.isEmpty()) return;
+
+        int W = getWidth(), H = getHeight();
+
+        for (EspService.Box b : list) {
+            // 1) бокс
+            c.drawRect(b.x1, b.y1, b.x2, b.y2, pBox);
+
+            // 2) точка на голове — верхняя треть бокса
+            float hx = b.cx();
+            float hy = b.y1 + (b.y2 - b.y1) * 0.15f;
+            c.drawCircle(hx, hy, 8f, pHead);
+
+            // 3) snapline — линия от низа экрана к голове
+            c.drawLine(W / 2f, H, hx, hy, pLine);
+
+            // 4) «дистанция» — эвристика по размеру бокса
+            float px = b.x2 - b.x1;
+            float py = b.y2 - b.y1;
+            float size = Math.max(px, py);
+            if (size > 1) {
+                String dist = String.format("%.0fm", 2000f / size);
+                c.drawText(dist, b.x1, b.y1 - 10f, pText);
+            }
+        }
+    }
+}
