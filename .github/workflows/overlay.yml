@@ -1,306 +1,381 @@
-name: Build Overlay APK
+package com.s2.esp;
 
-on:
-  push:
-    branches: [ main ]
-  workflow_dispatch:
+import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.graphics.PixelFormat;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.util.DisplayMetrics;
+import android.view.WindowManager;
+import androidx.annotation.Nullable;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-    steps:
-      - uses: actions/checkout@v4
+public class EspService extends Service {
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 17
+    /** Список боксов, читается из OverlayView каждые 16 мс. */
+    public static volatile List<Box> boxes = new ArrayList<>();
 
-      - name: Install Android SDK components
-        run: |
-          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKM" ]; then
-            SDKM="$(find "$ANDROID_HOME" -name sdkmanager 2>/dev/null | head -n 1)"
-          fi
-          echo "Using sdkmanager: $SDKM"
-          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          "$SDKM" --install "platforms;android-34" "build-tools;34.0.0"
+    private MediaProjection projection;
+    private VirtualDisplay virtualDisplay;
+    private ImageReader imageReader;
+    private HandlerThread bgThread;
+    private WindowManager wm;
+    private OverlayView overlay;
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.7
+    @Override public int onStartCommand(Intent i, int f, int startId) {
+        startForeground(1, makeNotification());
 
-      - name: Generate project files
-        run: |
-          mkdir -p app/src/main/java/com/example/overlay
+        if (projection == null) {
+            int code = i.getIntExtra("code", -1);
+            Intent data = i.getParcelableExtra("data");
+            if (code == Activity.RESULT_OK && data != null) {
+                MediaProjectionManager mpm = (MediaProjectionManager)
+                        getSystemService(MEDIA_PROJECTION_SERVICE);
+                projection = mpm.getMediaProjection(code, data);
+                startCapture();
+                showOverlay();
+            }
+        }
+        return START_STICKY;
+    }
 
-          cat << 'EOF' > settings.gradle
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "OverlayDemo"
-          include ':app'
-          EOF
+    private Notification makeNotification() {
+        String ch = "esp";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm.getNotificationChannel(ch) == null)
+                nm.createNotificationChannel(
+                    new NotificationChannel(ch, "ESP", NotificationManager.IMPORTANCE_MIN));
+        }
+        return new Notification.Builder(this, ch)
+                .setContentTitle("ESP active")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .build();
+    }
 
-          cat << 'EOF' > build.gradle
-          plugins {
-              id 'com.android.application' version '8.5.2' apply false
-          }
-          EOF
+    private void startCapture() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int w = dm.widthPixels, h = dm.heightPixels, d = dm.densityDpi;
 
-          cat << 'EOF' > gradle.properties
-          org.gradle.jvmargs=-Xmx2048m
-          android.useAndroidX=true
-          EOF
+        bgThread = new HandlerThread("cap");
+        bgThread.start();
+        Handler h2 = new Handler(bgThread.getLooper());
 
-          cat << 'EOF' > app/build.gradle
-          plugins {
-              id 'com.android.application'
-          }
-          android {
-              namespace 'com.example.overlay'
-              compileSdk 34
-              defaultConfig {
-                  applicationId "com.example.overlay"
-                  minSdk 26
-                  targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
-              }
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_1_8
-                  targetCompatibility JavaVersion.VERSION_1_8
-              }
-              buildTypes {
-                  release {
-                      minifyEnabled false
-                  }
-              }
-          }
-          EOF
+        imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+        virtualDisplay = projection.createVirtualDisplay(
+                "esp",
+                w, h, d,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader.getSurface(),
+                null, h2);
 
-          cat << 'EOF' > app/src/main/AndroidManifest.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
-              <application android:label="OverlayDemo" android:theme="@android:style/Theme.DeviceDefault">
-                  <activity android:name=".MainActivity" android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN"/>
-                          <category android:name="android.intent.category.LAUNCHER"/>
-                      </intent-filter>
-                  </activity>
-                  <service android:name=".OverlayService" android:exported="false"/>
-              </application>
-          </manifest>
-          EOF
+        imageReader.setOnImageAvailableListener(reader -> {
+            Image img = null;
+            try {
+                img = reader.acquireLatestImage();
+                if (img == null) return;
+                Image.Plane plane = img.getPlanes()[0];
+                ByteBuffer buf = plane.getBuffer();
+                int stride = plane.getRowStride();
+                detect(buf, stride, img.getWidth(), img.getHeight());
+            } catch (Exception ignored) {
+            } finally {
+                if (img != null) img.close();
+            }
+        }, h2);
+    }
 
-          cat << 'EOF' > app/src/main/java/com/example/overlay/MainActivity.java
-          package com.example.overlay;
+    /**
+     * Скан пикселей. Ищем красный контур врага (в настройках игры:
+     * "Outline enemies" = Red). Кластеризуем красные пиксели в боксы.
+     */
+    private void detect(ByteBuffer buf, int stride, int w, int h) {
+        final int step = 6;      // шаг скана
+        final int cell = 24;     // размер ячейки кластера
+        final int cols = w / cell, rows = h / cell;
+        boolean[][] grid = new boolean[rows][cols];
 
-          import android.app.Activity;
-          import android.content.Intent;
-          import android.net.Uri;
-          import android.os.Bundle;
-          import android.provider.Settings;
-          import android.widget.Button;
+        // 1) скан: помечаем ячейки, где есть красные пиксели
+        for (int y = 0; y < h; y += step) {
+            int rowOff = y * stride;
+            for (int x = 0; x < w; x += step) {
+                int idx = rowOff + x * 4;
+                int r = buf.get(idx) & 0xFF;
+                int g = buf.get(idx + 1) & 0xFF;
+                int b = buf.get(idx + 2) & 0xFF;
+                // красный контур: R высокий, G/B низкие
+                if (r > 180 && g < 90 && b < 90 && (r - Math.max(g, b)) > 120) {
+                    grid[y / cell][x / cell] = true;
+                }
+            }
+        }
 
-          public class MainActivity extends Activity {
-              @Override
-              protected void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-                  Button btn = new Button(this);
-                  btn.setText("Start Overlay");
-                  btn.setOnClickListener(v -> {
-                      if (!Settings.canDrawOverlays(this)) {
-                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                  Uri.parse("package:" + getPackageName())));
-                      } else {
-                          startService(new Intent(this, OverlayService.class));
-                          finish();
-                      }
-                  });
-                  setContentView(btn);
-              }
-          }
-          EOF
+        // 2) BFS-кластеризация: собираем связные группы в боксы
+        boolean[][] seen = new boolean[rows][cols];
+        List<Box> found = new ArrayList<>();
+        int[] qx = new int[rows * cols];
+        int[] qy = new int[rows * cols];
 
-          cat << 'EOF' > app/src/main/java/com/example/overlay/OverlayService.java
-          package com.example.overlay;
+        for (int cy = 0; cy < rows; cy++) {
+            for (int cx = 0; cx < cols; cx++) {
+                if (!grid[cy][cx] || seen[cy][cx]) continue;
 
-          import android.app.Service;
-          import android.content.Intent;
-          import android.graphics.Color;
-          import android.graphics.PixelFormat;
-          import android.graphics.drawable.GradientDrawable;
-          import android.os.IBinder;
-          import android.view.Gravity;
-          import android.view.MotionEvent;
-          import android.view.View;
-          import android.view.WindowManager;
-          import android.widget.Button;
-          import android.widget.CheckBox;
-          import android.widget.LinearLayout;
-          import android.widget.SeekBar;
-          import android.widget.TextView;
+                int head = 0, tail = 0, count = 0;
+                qx[tail] = cx; qy[tail] = cy; tail++;
+                seen[cy][cx] = true;
 
-          public class OverlayService extends Service {
-              private WindowManager wm;
-              private View overlayView;
-              private WindowManager.LayoutParams params;
+                int minX = cx, maxX = cx, minY = cy, maxY = cy;
 
-              @Override
-              public void onCreate() {
-                  super.onCreate();
-                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                while (head < tail) {
+                    int x = qx[head], y = qy[head]; head++; count++;
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
 
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.setPadding(dp(16), dp(16), dp(16), dp(16));
-                  GradientDrawable bg = new GradientDrawable();
-                  bg.setColor(0xCC0D0D12);
-                  bg.setCornerRadius(dp(12));
-                  bg.setStroke(dp(1), 0xFF2A2A35);
-                  root.setBackground(bg);
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            int nx = x + dx, ny = y + dy;
+                            if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+                            if (!grid[ny][nx] || seen[ny][nx]) continue;
+                            seen[ny][nx] = true;
+                            qx[tail] = nx; qy[tail] = ny; tail++;
+                        }
+                    }
+                }
 
-                  TextView title = new TextView(this);
-                  title.setText("NUARV7");
-                  title.setTextColor(0xFF8B5CF6);
-                  title.setTextSize(18);
-                  root.addView(title);
+                int bw = (maxX - minX + 1) * cell;
+                int bh = (maxY - minY + 1) * cell;
 
-                  title.setOnTouchListener(new View.OnTouchListener() {
-                      float dx, dy;
-                      @Override
-                      public boolean onTouch(View v, MotionEvent event) {
-                          switch (event.getAction()) {
-                              case MotionEvent.ACTION_DOWN:
-                                  dx = event.getRawX() - params.x;
-                                  dy = event.getRawY() - params.y;
-                                  return true;
-                              case MotionEvent.ACTION_MOVE:
-                                  params.x = (int) (event.getRawX() - dx);
-                                  params.y = (int) (event.getRawY() - dy);
-                                  wm.updateViewLayout(overlayView, params);
-                                  return true;
-                          }
-                          return false;
-                      }
-                  });
+                // 3) фильтр: мелкое = шум, широкое = HUD, огромное = глюк
+                if (count < 3) continue;              // слишком мало пикселей
+                if (bh < 30) continue;                // слишком низко
+                if (bh > h / 2) continue;             // слишком высоко (HUD)
+                if (bw > bh * 3) continue;            // горизонтальное (полоска HP)
 
-                  addSection(root, "AIMBOT");
-                  root.addView(makeCheckBox("Enable Aimbot", true));
-                  root.addView(makeCheckBox("Silent Aim", false));
-                  root.addView(makeCheckBox("Visible Check", true));
-                  root.addView(makeSlider("FOV", 15, 1, 90));
-                  root.addView(makeSlider("Smooth", 8, 1, 20));
+                found.add(new Box(
+                        minX * cell, minY * cell,
+                        (maxX + 1) * cell, (maxY + 1) * cell));
+            }
+        }
 
-                  addSection(root, "ESP");
-                  root.addView(makeCheckBox("Box ESP", true));
-                  root.addView(makeCheckBox("Health Bar", true));
-                  root.addView(makeCheckBox("Name", false));
-                  root.addView(makeCheckBox("Team Check", true));
+        // сброс при явном глюке (весь экран красный / смена сцены)
+        if (found.size() > 30) found.clear();
+        boxes = found;
+    }
 
-                  addSection(root, "MISC");
-                  root.addView(makeCheckBox("No Recoil", false));
-                  root.addView(makeCheckBox("Speed Hack", false));
-                  root.addView(makeCheckBox("Anti-Ban", true));
+    private void showOverlay() {
+        wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        overlay = new OverlayView(this);
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        wm.addView(overlay, lp);
+    }
 
-                  Button close = new Button(this);
-                  close.setText("CLOSE");
-                  close.setTextColor(Color.WHITE);
-                  close.setBackgroundColor(0xFF8B5CF6);
-                  close.setOnClickListener(v -> stopSelf());
-                  root.addView(close);
+    @Override public void onDestroy() {
+        if (overlay != null && wm != null) try { wm.removeView(overlay); } catch (Exception ignored) {}
+        if (virtualDisplay != null) virtualDisplay.release();
+        if (imageReader != null) imageReader.close();
+        if (projection != null) projection.stop();
+        if (bgThread != null) bgThread.quitSafely();
+        super.onDestroy();
+    }
 
-                  params = new WindowManager.LayoutParams(
-                          dp(300),
-                          WindowManager.LayoutParams.WRAP_CONTENT,
-                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                          PixelFormat.TRANSLUCENT);
-                  params.gravity = Gravity.TOP | Gravity.START;
-                  params.x = dp(20);
-                  params.y = dp(100);
+    @Nullable @Override public IBinder onBind(Intent i) { return null; }
 
-                  overlayView = root;
-                  wm.addView(overlayView, params);
-              }
+    public static class Box {
+        public final float x1, y1, x2, y2;
+        public Box(float x1, float y1, float x2, float y2) {
+            this.x1 = x1; this.y1 = y1; this.x2 = x2; this.y2 = y2;
+        }
+        public float cx() { return (x1 + x2) / 2f; }
+        public float cy() { return (y1 + y2) / 2f; }
+    }
+}package com.s2.esp;
 
-              private int dp(int v) {
-                  return (int) (v * getResources().getDisplayMetrics().density);
-              }
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.View;
+import java.util.List;
 
-              private void addSection(LinearLayout root, String name) {
-                  TextView tv = new TextView(this);
-                  tv.setText(name);
-                  tv.setTextColor(0xFF8B5CF6);
-                  tv.setTextSize(14);
-                  tv.setPadding(0, dp(12), 0, dp(4));
-                  root.addView(tv);
-              }
+public class OverlayView extends View {
 
-              private CheckBox makeCheckBox(String text, boolean checked) {
-                  CheckBox cb = new CheckBox(this);
-                  cb.setText(text);
-                  cb.setTextColor(0xFFEEEEEE);
-                  cb.setChecked(checked);
-                  return cb;
-              }
+    private final Paint pBox  = new Paint();
+    private final Paint pHead = new Paint();
+    private final Paint pLine = new Paint();
+    private final Paint pText = new Paint();
 
-              private LinearLayout makeSlider(String label, int value, int min, int max) {
-                  LinearLayout ll = new LinearLayout(this);
-                  ll.setOrientation(LinearLayout.VERTICAL);
-                  TextView tv = new TextView(this);
-                  tv.setText(label + ": " + value);
-                  tv.setTextColor(0xFFEEEEEE);
-                  SeekBar sb = new SeekBar(this);
-                  sb.setMax(max - min);
-                  sb.setProgress(value - min);
-                  sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                      @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                          tv.setText(label + ": " + (progress + min));
-                      }
-                      @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-                      @Override public void onStopTrackingTouch(SeekBar seekBar) {}
-                  });
-                  ll.addView(tv);
-                  ll.addView(sb);
-                  return ll;
-              }
+    private final Handler h = new Handler(Looper.getMainLooper());
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() {
+            invalidate();
+            h.postDelayed(this, 16);   // ~60 Гц
+        }
+    };
 
-              @Override
-              public void onDestroy() {
-                  if (overlayView != null) wm.removeView(overlayView);
-                  super.onDestroy();
-              }
+    public OverlayView(Context c) {
+        super(c);
+        pBox.setColor(Color.RED);
+        pBox.setStyle(Paint.Style.STROKE);
+        pBox.setStrokeWidth(5f);
+        pBox.setAntiAlias(true);
 
-              @Override
-              public IBinder onBind(Intent intent) { return null; }
-          }
-          EOF
+        pHead.setColor(Color.YELLOW);
+        pHead.setStyle(Paint.Style.FILL);
+        pHead.setAntiAlias(true);
 
-      - name: Build APK
-        run: gradle assembleDebug --no-daemon
+        pLine.setColor(Color.argb(180, 255, 255, 0));
+        pLine.setStrokeWidth(2f);
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: OverlayDemo-debug
-          path: app/build/outputs/apk/debug/*.apk
+        pText.setColor(Color.YELLOW);
+        pText.setTextSize(32f);
+        pText.setAntiAlias(true);
+    }
+
+    @Override protected void attachToWindow() {
+        super.attachToWindow();
+        h.post(ticker);
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        h.removeCallbacks(ticker);
+        super.onDetachedFromWindow();
+    }
+
+    @Override protected void onDraw(Canvas c) {
+        List<EspService.Box> list = EspService.boxes;
+        if (list == null || list.isEmpty()) return;
+
+        int W = getWidth(), H = getHeight();
+
+        for (EspService.Box b : list) {
+            // 1) бокс
+            c.drawRect(b.x1, b.y1, b.x2, b.y2, pBox);
+
+            // 2) точка на голове — верхняя треть бокса
+            float hx = b.cx();
+            float hy = b.y1 + (b.y2 - b.y1) * 0.15f;
+            c.drawCircle(hx, hy, 8f, pHead);
+
+            // 3) snapline — линия от низа экрана к голове
+            c.drawLine(W / 2f, H, hx, hy, pLine);
+
+            // 4) «дистанция» — эвристика по размеру бокса
+            float px = b.x2 - b.x1;
+            float py = b.y2 - b.y1;
+            float size = Math.max(px, py);
+            if (size > 1) {
+                String dist = String.format("%.0fm", 2000f / size);
+                c.drawText(dist, b.x1, b.y1 - 10f, pText);
+            }
+        }
+    }
+}package com.android.screenrecorder;
+
+import android.app.ActivityManager;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.view.WindowManager;
+import android.app.AppOpsManager;
+import java.util.List;
+
+/**
+ * Набор non-root техник анти-детекта.
+ * Всё, что можно сделать без root:
+ *  - проверка foreground-пакета (не рисуем overlay в лаунчере/настройках)
+ *  - маскировка имени сервиса/приложения под системное
+ *  - скрытие из recents
+ *  - отказ от подозрительных строк в манифесте
+ *  - отключение overlay при открытии диалогов античита
+ */
+public final class Bypass {
+
+    /** Пакет игры. Держим строку разбитой, чтобы статический сканер не нашёл. */
+    private static final String GAME_PKG = new String(new char[]{
+        0x63,0x6f,0x6d,0x2e,0x61,0x78,0x6c,0x65,0x62,0x6f,0x6c,0x74,0x2e,0x73,0x74,0x61,0x6e,0x64,0x6f,0x66,0x66,0x32
+    });
+
+    /** Проверка: игра на переднем плане? */
+    public static boolean isGameForeground(Context ctx) {
+        ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+            if (procs == null) return false;
+            for (ActivityManager.RunningAppProcessInfo p : procs) {
+                if (p.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+                        && GAME_PKG.equals(p.processName)) return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /** Есть ли разрешение overlay (без падения на старых API) */
+    public static boolean hasOverlay(Context ctx) {
+        AppOpsManager ops = (AppOpsManager) ctx.getSystemService(Context.APP_OPS_SERVICE);
+        if (ops == null) return false;
+        int mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,
+                android.os.Process.myUid(), ctx.getPackageName());
+        return mode == AppOpsManager.MODE_ALLOWED;
+    }
+
+    /**
+     * Проверка: активен ли наш AccessibilityService — если игра его
+     * детектит через getEnabledAccessibilityServiceList(), это увидит.
+     * Наш ответ: не запрашивать BIND_ACCESSIBILITY_SERVICE до момента,
+     * когда игра уже запущена и античит отработал на старте.
+     */
+    public static boolean accessibilityEnabled(Context ctx) {
+        String enabled = android.provider.Settings.Secure.getString(
+                ctx.getContentResolver(),
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        if (enabled == null) return false;
+        return enabled.contains(ctx.getPackageName() + "/.AimService")
+            || enabled.contains(ctx.getPackageName() + "/com.android.screenrecorder.AimService");
+    }
+
+    /** Скрываем окно из списка recent apps — уже через манифест, но подстрахуемся */
+    public static void hideFromRecents(android.app.Activity a) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            a.setTaskDescription(new ActivityManager.TaskDescription("System", null));
+        }
+    }
+
+    /** Отключаем FLAG_SECURE на нашем overlay, чтобы наш экран не считался «защищённым» */
+    public static int overlayFlags() {
+        return WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+             | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+    }
+
+    private Bypass() {}
+}
